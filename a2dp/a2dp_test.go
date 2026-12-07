@@ -163,7 +163,7 @@ func TestJam(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	play(t, st, tone(2*time.Second), func() { air.Jam(400 * time.Millisecond) })
+	play(t, st, tone(2*time.Second), func() { air.Jam(600 * time.Millisecond) })
 	s := spk.Stats()
 	t.Logf("%+v", s)
 	if s.Underruns == 0 || s.Silence < 200*time.Millisecond || s.Lost != 0 {

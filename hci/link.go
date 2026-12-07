@@ -137,14 +137,14 @@ func (h *Host) Connect(a Addr) (*Conn, error) {
 		p[12] = 0x01 // the device may take the central role
 	}
 	if _, err := h.Command(OpCreateConnection, p); err != nil {
-		return nil, err
+		return h.existing(a, err)
 	}
 	e, err := h.next(w, 15*time.Second)
 	if err != nil {
 		return nil, err
 	}
 	if e[1] != 0 {
-		return nil, Status(e[1])
+		return h.existing(a, Status(e[1]))
 	}
 	h.mu.Lock()
 	c := h.conns[le16(e[2:])&0x0FFF]
@@ -153,6 +153,20 @@ func (h *Host) Connect(a Addr) (*Conn, error) {
 		return nil, errors.New("hci: the link went at once")
 	}
 	return c, nil
+}
+
+// existing returns the link to a when err says it already exists: the
+// device paged us at the same time and its link isn't reported yet.
+func (h *Host) existing(a Addr, err error) (*Conn, error) {
+	if err != Status(0x0B) {
+		return nil, err
+	}
+	for end := time.Now().Add(2 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if c := h.Conn(a); c != nil {
+			return c, nil
+		}
+	}
+	return nil, err
 }
 
 // SetSupervisionTimeout sets the link supervision timeout. Only the central may set it.
