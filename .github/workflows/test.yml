@@ -1,0 +1,64 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  go:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        go: ['1.24.x', 'stable']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+      - name: Install ffmpeg (the SBC round trips decode with it; skipped without)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: go vet ./...
+      - run: go test ./...
+      - name: Simulated example
+        working-directory: examples
+        run: go vet ./simulated ./boards && go run ./simulated
+
+  race:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - run: go test -race ./...
+
+  tinygo:
+    runs-on: ubuntu-latest
+    env:
+      TINYGO_VERSION: 0.44.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+      - name: Install TinyGo
+        run: |
+          wget -q https://github.com/tinygo-org/tinygo/releases/download/v${TINYGO_VERSION}/tinygo_${TINYGO_VERSION}_amd64.deb
+          sudo dpkg -i tinygo_${TINYGO_VERSION}_amd64.deb
+          tinygo version
+      - name: Test the packages on the host
+        run: tinygo test ./sbc/... ./avdtp/... ./l2cap/... ./sdp/... ./sim/... ./a2dp/...
+      - name: Build the examples for each board
+        working-directory: examples
+        run: |
+          tinygo build -size short -o /tmp/test.uf2 -target=pico-w -scheduler=tasks ./picow-speaker
+          tinygo build -size short -o /tmp/test.uf2 -target=pico2-w -scheduler=tasks ./picow-speaker
+      - name: Build the whole stack for boards without a radio driver here
+        working-directory: examples
+        run: |
+          for t in pca10056 feather-nrf52840 esp32-coreboard-v2 esp32c3-12f; do
+            tinygo build -size short -o /tmp/boards.bin -target=$t -scheduler=tasks ./boards
+          done
