@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
-// Package avrcp is AVRCP over AVCTP (PSM 0x17): pass-through buttons and
-// absolute volume (AVRCP 1.4), as both controller and target.
+// Package avrcp is AVRCP over AVCTP (PSM 0x17): pass-through buttons,
+// absolute volume (AVRCP 1.4) and track change notifications, as both
+// controller and target.
 package avrcp
 
 import (
@@ -85,6 +86,7 @@ const (
 
 // Events.
 const (
+	EventTrackChanged  = 0x02
 	EventVolumeChanged = 0x0D
 )
 
@@ -110,8 +112,12 @@ type Agent struct {
 	OnSetVolume func(v byte)
 	// OnVolume is told when the other device's volume changes (after Session.WatchVolume).
 	OnVolume func(s *Session, v byte)
+	// OnTrackChanged is told when the other device changes track (after Session.WatchTrack), in its own goroutine.
+	OnTrackChanged func(s *Session)
 	// OnSession is told of each session the other device opens.
 	OnSession func(*Session)
+	// Tracks makes us a target for track change notifications (see TrackChanged).
+	Tracks bool
 
 	m        *l2cap.Mux
 	mu       sync.Mutex
@@ -142,7 +148,8 @@ func (a *Agent) accept(ch *l2cap.Channel) {
 }
 
 func (a *Agent) newSession(ch *l2cap.Channel) *Session {
-	s := &Session{a: a, ch: ch, pending: map[byte]chan []byte{}, done: make(chan struct{}), watchLabel: -1, theirWatch: -1, lastVolume: -1}
+	s := &Session{a: a, ch: ch, pending: map[byte]chan []byte{}, done: make(chan struct{}),
+		watchLabel: -1, theirWatch: -1, lastVolume: -1, trackLabel: -1, theirTrack: -1}
 	a.sessions[ch.Link()] = s
 	return s
 }
@@ -210,6 +217,8 @@ type Session struct {
 	watchLabel int // our volume registration with them (-1: none)
 	lastVolume int // their volume as last heard (-1: not yet)
 	theirWatch int // their volume registration with us (-1: none)
+	trackLabel int // our track registration with them (-1: none)
+	theirTrack int // their track registration with us (-1: none)
 	done       chan struct{}
 	txMu       sync.Mutex
 	tx         [64]byte
@@ -332,23 +341,35 @@ func (s *Session) vendorCommand(label, ctype byte, ops []byte) {
 		case 0x02: // company IDs
 			answer(rsStable, 0x02, 1, btSIG[0], btSIG[1], btSIG[2])
 		case 0x03: // events
+			ev := [4]byte{0x03, 0}
 			if hasVolume {
-				answer(rsStable, 0x03, 1, EventVolumeChanged)
-			} else {
-				answer(rsStable, 0x03, 0)
+				ev[2+ev[1]] = EventVolumeChanged
+				ev[1]++
 			}
+			if s.a.Tracks {
+				ev[2+ev[1]] = EventTrackChanged
+				ev[1]++
+			}
+			answer(rsStable, ev[:2+ev[1]]...)
 		default:
 			answer(rsRejected, 0x01)
 		}
 	case pduRegisterNotify:
-		if len(params) < 1 || params[0] != EventVolumeChanged || !hasVolume {
+		switch {
+		case len(params) >= 1 && params[0] == EventVolumeChanged && hasVolume:
+			s.mu.Lock()
+			s.theirWatch = int(label)
+			s.mu.Unlock()
+			answer(rsInterim, EventVolumeChanged, s.a.Volume())
+		case len(params) >= 1 && params[0] == EventTrackChanged && s.a.Tracks:
+			s.mu.Lock()
+			s.theirTrack = int(label)
+			s.mu.Unlock()
+			// Identifier 0: a track is selected (no browsing).
+			answer(rsInterim, EventTrackChanged, 0, 0, 0, 0, 0, 0, 0, 0)
+		default:
 			answer(rsRejected, 0x01)
-			return
 		}
-		s.mu.Lock()
-		s.theirWatch = int(label)
-		s.mu.Unlock()
-		answer(rsInterim, EventVolumeChanged, s.a.Volume())
 	case pduSetAbsVolume:
 		if !hasVolume || len(params) < 1 {
 			answer(rsNotImpl)
@@ -375,15 +396,55 @@ func (s *Session) volumeChanged(v byte) {
 	}
 }
 
+// TrackChanged notifies devices that registered for track changes (see Tracks).
+func (a *Agent) TrackChanged() {
+	a.mu.Lock()
+	ss := make([]*Session, 0, len(a.sessions))
+	for _, s := range a.sessions {
+		ss = append(ss, s)
+	}
+	a.mu.Unlock()
+	for _, s := range ss {
+		s.mu.Lock()
+		l := s.theirTrack
+		s.theirTrack = -1 // it registers again for the next change
+		s.mu.Unlock()
+		if l >= 0 {
+			_ = s.send(byte(l), true, false, vendor(rsChanged, pduRegisterNotify, EventTrackChanged, 0, 0, 0, 0, 0, 0, 0, 0))
+		}
+	}
+}
+
 // response handles an answer to one of our commands.
 func (s *Session) response(label byte, frame []byte) {
 	s.mu.Lock()
 	watch := s.watchLabel == int(label)
+	track := s.trackLabel == int(label)
 	ch := s.pending[label]
 	if ch != nil {
 		delete(s.pending, label)
 	}
+	rt := frame[0] & 0x0F
+	// After the interim answer, a track registration ends in CHANGED, or in
+	// REJECTED when the device switches players (addressed player changed):
+	// register again either way.
+	again := track && ch == nil && (rt == rsChanged || rt == rsRejected)
+	if again {
+		s.trackLabel = -1
+	}
 	s.mu.Unlock()
+	if again {
+		p, ok := vendorParams(frame)
+		changed := rt == rsChanged && ok && len(p) >= 1 && p[0] == EventTrackChanged
+		go func() {
+			// One goroutine for both (stacks are costly): report, then register again.
+			if f := s.a.OnTrackChanged; changed && f != nil {
+				f(s)
+			}
+			_ = s.WatchTrack()
+		}()
+		return
+	}
 	if watch && frame[0]&0x0F == rsChanged {
 		// Their volume changed: report it and register again.
 		if p, ok := vendorParams(frame); ok && len(p) >= 2 && p[0] == EventVolumeChanged {
@@ -432,18 +493,18 @@ func vendorParams(f []byte) ([]byte, bool) {
 	return p, true
 }
 
-// request sends a command and waits for its answer; keep keeps the label for notifications.
-func (s *Session) request(frame []byte, keep bool) (byte, []byte, error) {
+// request sends a command and waits for its answer; keep, if set, keeps the label for notifications.
+func (s *Session) request(frame []byte, keep *int) (byte, []byte, error) {
 	ch := make(chan []byte, 1)
 	s.mu.Lock()
 	label := s.label
-	for i := 0; i < 16 && (s.pending[label] != nil || s.watchLabel == int(label)); i++ {
+	for i := 0; i < 16 && (s.pending[label] != nil || s.watchLabel == int(label) || s.trackLabel == int(label)); i++ {
 		label = (label + 1) & 0x0F
 	}
 	s.label = (label + 1) & 0x0F
 	s.pending[label] = ch
-	if keep {
-		s.watchLabel = int(label)
+	if keep != nil {
+		*keep = int(label)
 	}
 	s.mu.Unlock()
 	if err := s.send(label, false, false, frame); err != nil {
@@ -473,7 +534,7 @@ func (s *Session) request(frame []byte, keep bool) (byte, []byte, error) {
 // Press presses and releases a button on the other device.
 func (s *Session) Press(b Button) error {
 	for _, state := range []byte{0x00, 0x80} {
-		if _, _, err := s.request([]byte{ctControl, panel, opPassThrough, state | byte(b), 0}, false); err != nil {
+		if _, _, err := s.request([]byte{ctControl, panel, opPassThrough, state | byte(b), 0}, nil); err != nil {
 			return err
 		}
 	}
@@ -482,7 +543,7 @@ func (s *Session) Press(b Button) error {
 
 // Events lists the events the other device supports.
 func (s *Session) Events() ([]byte, error) {
-	_, f, err := s.request(vendor(ctStatus, pduGetCapabilities, 0x03), false)
+	_, f, err := s.request(vendor(ctStatus, pduGetCapabilities, 0x03), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -512,7 +573,7 @@ func (s *Session) SetVolume(v byte) (byte, error) {
 	if v > MaxVolume {
 		v = MaxVolume
 	}
-	_, f, err := s.request(vendor(ctControl, pduSetAbsVolume, v), false)
+	_, f, err := s.request(vendor(ctControl, pduSetAbsVolume, v), nil)
 	if err != nil {
 		return 0, err
 	}
@@ -525,7 +586,7 @@ func (s *Session) SetVolume(v byte) (byte, error) {
 
 // WatchVolume registers for volume changes (see Agent.OnVolume) and returns the volume now.
 func (s *Session) WatchVolume() (byte, error) {
-	_, f, err := s.request(vendor(ctNotify, pduRegisterNotify, EventVolumeChanged, 0, 0, 0, 0), true)
+	_, f, err := s.request(vendor(ctNotify, pduRegisterNotify, EventVolumeChanged, 0, 0, 0, 0), &s.watchLabel)
 	if err != nil {
 		s.mu.Lock()
 		s.watchLabel = -1
@@ -537,4 +598,27 @@ func (s *Session) WatchVolume() (byte, error) {
 		return 0, errBad
 	}
 	return p[1] & MaxVolume, nil
+}
+
+// WatchTrack registers for track changes (see Agent.OnTrackChanged), unless already registered.
+// A device without them gives ErrNotImplemented or ErrRejected (see Events).
+func (s *Session) WatchTrack() error {
+	s.mu.Lock()
+	on := s.trackLabel >= 0
+	s.mu.Unlock()
+	if on {
+		return nil
+	}
+	_, f, err := s.request(vendor(ctNotify, pduRegisterNotify, EventTrackChanged, 0, 0, 0, 0), &s.trackLabel)
+	if err == nil {
+		if p, ok := vendorParams(f); !ok || len(p) < 1 || p[0] != EventTrackChanged {
+			err = errBad
+		}
+	}
+	if err != nil {
+		s.mu.Lock()
+		s.trackLabel = -1
+		s.mu.Unlock()
+	}
+	return err
 }

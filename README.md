@@ -30,8 +30,9 @@ Low Energy only (the original ESP32 aside), so Bluetooth Classic there
 needs a separate controller that speaks HCI, such as one on a UART.
 
 Not here: Bluetooth Low Energy, an AAC encoder or decoder, codecs other
-than SBC and AAC (aptX, LDAC), and AVRCP's track information. A sink
-hands its stream's frames on as they came; `sbc.Decoder` decodes SBC.
+than SBC and AAC (aptX, LDAC), and AVRCP's track information (titles,
+artists: only that the track changed is here). A sink hands its stream's frames on as they came;
+`sbc.Decoder` decodes SBC.
 
 ## Packages
 
@@ -42,7 +43,7 @@ hands its stream's frames on as they came; `sbc.Decoder` decodes SBC.
 | `sdp`    | Finds a device's services, and offers ours. |
 | `avdtp`  | Sets up an audio stream with a speaker and carries it (both roles; delay reports). |
 | `a2dp`   | Plays to speakers: `Source` finds, pairs, streams SBC, or AAC (frames made elsewhere) to a speaker that takes it; with `Supervision`, a speaker notices sooner that the source restarted or went out of reach, and takes it back. `Sink` is the other side: phones find, pair with (while `hci.Host.Pairable` allows) and play to it, and it hands each stream's SBC frames on undecoded. |
-| `avrcp`  | Remote control: the speaker's buttons (play, pause, next, previous) and its own volume (absolute volume, with its knob followed). |
+| `avrcp`  | Remote control: the speaker's buttons (play, pause, next, previous) and its own volume (absolute volume, with its knob followed); a sink hears when the player changes track (`Session.WatchTrack`). |
 | `sbc`    | The SBC encoder every Bluetooth speaker takes, which allocates nothing per frame; `NewFixedEncoder` is the same in integers only, fast enough for real time on a Cortex-M0+ without an FPU (Pico W). And an integer decoder. |
 | `sim`    | Simulated controllers sharing a simulated air, at Bluetooth's data rate, which can be jammed. |
 | `sim/speaker` | A simulated speaker that plays in real time and counts its stutters (`NewAAC`: one that takes AAC too). |

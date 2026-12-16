@@ -84,6 +84,7 @@ func NewSinkFor(h *hci.Host, sources int) *Sink {
 	sdp.Serve(m,
 		sdp.A2DP(0x00010001, true, h.Name),
 		sdp.AVRCP(0x00010002, true, sdp.AVRCPMonitor, h.Name), // sources set our volume
+		sdp.AVRCP(0x00010003, false, sdp.AVRCPPlayer, h.Name), // controller too: we watch the source's tracks
 	)
 	return s
 }

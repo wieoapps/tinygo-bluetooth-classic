@@ -3,12 +3,15 @@
 package a2dp_test
 
 import (
+	"bytes"
+	"errors"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/wieoapps/tinygo-bluetooth-classic/a2dp"
 	"github.com/wieoapps/tinygo-bluetooth-classic/avdtp"
+	"github.com/wieoapps/tinygo-bluetooth-classic/avrcp"
 	"github.com/wieoapps/tinygo-bluetooth-classic/hci"
 	"github.com/wieoapps/tinygo-bluetooth-classic/sim"
 )
@@ -257,5 +260,70 @@ func TestSinkTakesASecondSource(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatalf("source %d: no stream started", i+1)
 		}
+	}
+}
+
+// The sink follows a phone's tracks: told of each change, and of the
+// next one too (it asks again after each).
+func TestSinkFollowsTracks(t *testing.T) {
+	sink, phone, _ := sinkSetup(t, func() bool { return true })
+	phone.RC.Tracks = true
+	changes := make(chan struct{}, 8)
+	sink.RC.OnTrackChanged = func(*avrcp.Session) { changes <- struct{}{} }
+	watching := make(chan error, 1)
+	sink.RC.OnSession = func(rs *avrcp.Session) {
+		ev, err := rs.Events()
+		if err == nil && !bytes.Contains(ev, []byte{avrcp.EventTrackChanged}) {
+			err = errors.New("the phone doesn't list track changes")
+		}
+		if err == nil {
+			err = rs.WatchTrack()
+		}
+		watching <- err
+	}
+	if _, err := phone.Connect(picoAddr); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-watching:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no remote control session")
+	}
+	for i := 0; i < 3; i++ {
+		// It asks again after each change: tell until it hears.
+		deadline := time.Now().Add(3 * time.Second)
+		heard := false
+		for !heard && time.Now().Before(deadline) {
+			phone.RC.TrackChanged()
+			select {
+			case <-changes:
+				heard = true
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		if !heard {
+			t.Fatalf("change %d not heard", i+1)
+		}
+	}
+}
+
+// A phone that can't tell of tracks says so.
+func TestSinkTracksNotTold(t *testing.T) {
+	sink, phone, _ := sinkSetup(t, func() bool { return true })
+	watching := make(chan error, 1)
+	sink.RC.OnSession = func(rs *avrcp.Session) { watching <- rs.WatchTrack() }
+	if _, err := phone.Connect(picoAddr); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-watching:
+		if err != avrcp.ErrRejected {
+			t.Fatalf("watching a phone without tracks: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no remote control session")
 	}
 }
