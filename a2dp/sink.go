@@ -4,6 +4,7 @@ package a2dp
 
 import (
 	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/wieoapps/tinygo-bluetooth-classic/avdtp"
@@ -27,15 +28,30 @@ var SinkSBC = avdtp.SBC{
 	MaxBitpool: MaxBitpool,
 }
 
-// Sink is the speaker side of a host. It takes SBC and hands the frames on
-// undecoded (avdtp.Stream.Read).
+// SinkAAC is the AAC a Sink takes when it offers AAC (OfferAAC): AAC LC
+// (MPEG-2 or MPEG-4), 44.1 or 48 kHz, mono or stereo, constant or variable
+// bitrate up to 320 kbit/s, which package aac decodes.
+var SinkAAC = avdtp.AAC{
+	ObjectTypes: avdtp.AACMPEG2LC | avdtp.AACMPEG4LC,
+	Freqs:       avdtp.AACFreq44100 | avdtp.AACFreq48000,
+	Channels:    avdtp.AACMono | avdtp.AACStereo,
+	VBR:         true,
+	Bitrate:     320000,
+}
+
+// Sink is the speaker side of a host. It takes SBC, and AAC when offered
+// (OfferAAC), and hands the frames on undecoded (avdtp.Stream.Read); the
+// stream's Codec says which.
 type Sink struct {
 	Host *hci.Host
 	Mux  *l2cap.Mux
 	AV   *avdtp.Agent
 	EP   *avdtp.Endpoint   // the first of EPs
-	EPs  []*avdtp.Endpoint // one per source that may be connected at once
-	RC   *avrcp.Agent
+	EPs  []*avdtp.Endpoint // SBC: one per source that may be connected at once
+	// EPsAAC are the AAC end points, one beside each of EPs: an AAC stream
+	// takes its SBC end point's place.
+	EPsAAC []*avdtp.Endpoint
+	RC     *avrcp.Agent
 
 	// OnStream is called in its own goroutine for each stream a source
 	// starts; it reads until the stream stops. OnStop is told when it stops.
@@ -43,6 +59,8 @@ type Sink struct {
 	OnStop   func(st *avdtp.Stream)
 	// OnVolume is told the volume a source sets (0-127).
 	OnVolume func(v byte)
+
+	aac atomic.Bool // offered
 }
 
 // NewSink adds an A2DP sink with AVRCP to h. Call it before h.Init.
@@ -59,22 +77,30 @@ func NewSinkFor(h *hci.Host, sources int) *Sink {
 		h.PINs = []string{"0000", "1234", "8888", "1111"}
 	}
 	s := &Sink{Host: h, Mux: m}
-	for i := 0; i < max(sources, 1); i++ {
+	n := max(sources, 1)
+	for i := 0; i < n; i++ {
+		ac := SinkAAC
 		ep := &avdtp.Endpoint{SEID: byte(1 + i), Sink: true, Caps: avdtp.Caps{SBC: SinkSBC, DelayReporting: true}}
-		ep.OnStart = func(st *avdtp.Stream) {
-			if f := s.OnStream; f != nil {
-				f(st)
+		aac := &avdtp.Endpoint{SEID: byte(1 + n + i), Sink: true, Caps: avdtp.Caps{Codec: avdtp.CodecAAC, AAC: &ac, DelayReporting: true}}
+		aac.SetOffered(false) // until OfferAAC
+		avdtp.Share(ep, aac)
+		for _, e := range []*avdtp.Endpoint{ep, aac} {
+			e.OnStart = func(st *avdtp.Stream) {
+				if f := s.OnStream; f != nil {
+					f(st)
+				}
 			}
-		}
-		ep.OnStop = func(st *avdtp.Stream) {
-			if f := s.OnStop; f != nil {
-				f(st)
+			e.OnStop = func(st *avdtp.Stream) {
+				if f := s.OnStop; f != nil {
+					f(st)
+				}
 			}
 		}
 		s.EPs = append(s.EPs, ep)
+		s.EPsAAC = append(s.EPsAAC, aac)
 	}
 	s.EP = s.EPs[0]
-	s.AV = avdtp.New(m, s.EPs...)
+	s.AV = avdtp.New(m, append(append([]*avdtp.Endpoint(nil), s.EPs...), s.EPsAAC...)...)
 	s.RC = avrcp.New(m)
 	s.RC.OnSetVolume = func(v byte) {
 		if f := s.OnVolume; f != nil {
@@ -87,6 +113,18 @@ func NewSinkFor(h *hci.Host, sources int) *Sink {
 		sdp.AVRCP(0x00010003, false, sdp.AVRCPPlayer, h.Name), // controller too: we watch the source's tracks
 	)
 	return s
+}
+
+// OfferAAC sets whether sources are offered AAC beside SBC (off at
+// first). Sources that set up a stream afterwards see it; most take AAC
+// when offered. A stream's Codec is then avdtp.CodecAAC, its AAC the
+// settings, and each Read one frame: an LATM AudioMuxElement, which
+// aac.Decoder.DecodeLATM decodes.
+func (s *Sink) OfferAAC(on bool) {
+	for _, ep := range s.EPsAAC {
+		ep.SetOffered(on)
+	}
+	s.aac.Store(on)
 }
 
 // sourceWait is how long a called-back source may take to set up its own stream.
@@ -126,7 +164,12 @@ func (s *Sink) Connect(a hci.Addr) (*avdtp.Stream, error) {
 	if err != nil {
 		return nil, err
 	}
+	type source struct {
+		seid byte
+		caps avdtp.Caps
+	}
 	var lastErr error = ErrNoSource
+	var sources []source
 	for _, r := range eps {
 		if r.Sink || !r.Audio || r.InUse {
 			continue
@@ -136,33 +179,62 @@ func (s *Sink) Connect(a hci.Addr) (*avdtp.Stream, error) {
 			lastErr = err
 			continue
 		}
-		if !ok || caps.Codec != avdtp.CodecSBC {
+		if ok {
+			sources = append(sources, source{r.SEID, caps})
+		}
+	}
+	// AAC first when offered, as a source choosing would.
+	for _, codec := range [2]byte{avdtp.CodecAAC, avdtp.CodecSBC} {
+		if codec == avdtp.CodecAAC && !s.aac.Load() {
 			continue
 		}
-		cfg, err := avdtp.Choose(caps.SBC, s.EP.Caps.SBC.MaxBitpool)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		var st *avdtp.Stream
-		err = avdtp.Error(0x13) // no end point of ours free
-		for _, ep := range s.EPs {
-			if st, err = sess.Configure(ep, r.SEID, cfg, caps.DelayReporting); err == nil || sess.Stream() != nil {
-				break
+		for _, r := range sources {
+			if r.caps.Codec != codec {
+				continue
 			}
-		}
-		if err != nil {
-			if sess.Stream() != nil {
-				return s.take(sess.Stream()) // it set one up meanwhile
+			var configure func(ep *avdtp.Endpoint) (*avdtp.Stream, error)
+			ours := s.EPs
+			if codec == avdtp.CodecAAC {
+				cfg, err := avdtp.ChooseAAC(*r.caps.AAC, SinkAAC.Bitrate)
+				if err != nil {
+					lastErr = err
+					continue
+				}
+				cfg.VBR = r.caps.AAC.VBR
+				configure = func(ep *avdtp.Endpoint) (*avdtp.Stream, error) {
+					return sess.ConfigureAAC(ep, r.seid, cfg, r.caps.DelayReporting)
+				}
+				ours = s.EPsAAC
+			} else {
+				cfg, err := avdtp.Choose(r.caps.SBC, s.EP.Caps.SBC.MaxBitpool)
+				if err != nil {
+					lastErr = err
+					continue
+				}
+				configure = func(ep *avdtp.Endpoint) (*avdtp.Stream, error) {
+					return sess.Configure(ep, r.seid, cfg, r.caps.DelayReporting)
+				}
 			}
-			lastErr = err
-			continue
+			var st *avdtp.Stream
+			err := error(avdtp.Error(0x13)) // no end point of ours free
+			for _, ep := range ours {
+				if st, err = configure(ep); err == nil || sess.Stream() != nil {
+					break
+				}
+			}
+			if err != nil {
+				if sess.Stream() != nil {
+					return s.take(sess.Stream()) // it set one up meanwhile
+				}
+				lastErr = err
+				continue
+			}
+			if err := st.Start(); err != nil {
+				st.Close()
+				return nil, err
+			}
+			return st, nil
 		}
-		if err := st.Start(); err != nil {
-			st.Close()
-			return nil, err
-		}
-		return st, nil
 	}
 	return nil, lastErr
 }

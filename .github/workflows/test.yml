@@ -51,7 +51,7 @@ jobs:
           sudo dpkg -i tinygo_${TINYGO_VERSION}_amd64.deb
           tinygo version
       - name: Test the packages on the host
-        run: tinygo test ./sbc/... ./avdtp/... ./l2cap/... ./sdp/... ./sim/... ./a2dp/...
+        run: tinygo test ./sbc/... ./avdtp/... ./l2cap/... ./sdp/... ./sim/... ./a2dp/... ./aac/...
       - name: Build the examples for each board
         working-directory: examples
         run: |

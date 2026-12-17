@@ -1,7 +1,7 @@
 # tinygo-bluetooth-classic
 
 Bluetooth Classic (BR/EDR) audio in pure Go for TinyGo and Go: A2DP
-source and sink, AVDTP, AVRCP, SBC.
+source and sink, AVDTP, AVRCP, SBC, and an AAC decoder.
 
 Play music to Bluetooth speakers and headphones, and take their buttons
 and volume, from a computer or a microcontroller; or be the speaker, and
@@ -29,10 +29,10 @@ ESP32 boards, to keep the code portable: their own radios are Bluetooth
 Low Energy only (the original ESP32 aside), so Bluetooth Classic there
 needs a separate controller that speaks HCI, such as one on a UART.
 
-Not here: Bluetooth Low Energy, an AAC encoder or decoder, codecs other
+Not here: Bluetooth Low Energy, an AAC encoder, HE-AAC, codecs other
 than SBC and AAC (aptX, LDAC), and AVRCP's track information (titles,
-artists: only that the track changed is here). A sink hands its stream's frames on as they came;
-`sbc.Decoder` decodes SBC.
+artists: only that the track changed is here). A sink hands its stream's
+frames on as they came; `sbc.Decoder` decodes SBC, `aac.Decoder` AAC.
 
 ## Packages
 
@@ -42,8 +42,9 @@ artists: only that the track changed is here). A sink hands its stream's frames 
 | `l2cap`  | The channels everything else runs on. |
 | `sdp`    | Finds a device's services, and offers ours. |
 | `avdtp`  | Sets up an audio stream with a speaker and carries it (both roles; delay reports). |
-| `a2dp`   | Plays to speakers: `Source` finds, pairs, streams SBC, or AAC (frames made elsewhere) to a speaker that takes it; with `Supervision`, a speaker notices sooner that the source restarted or went out of reach, and takes it back. `Sink` is the other side: phones find, pair with (while `hci.Host.Pairable` allows) and play to it, and it hands each stream's SBC frames on undecoded. |
+| `a2dp`   | Plays to speakers: `Source` finds, pairs, streams SBC, or AAC (frames made elsewhere) to a speaker that takes it; with `Supervision`, a speaker notices sooner that the source restarted or went out of reach, and takes it back. `Sink` is the other side: phones find, pair with (while `hci.Host.Pairable` allows) and play to it, and it hands each stream's SBC frames on undecoded, or AAC ones when it offers AAC (`OfferAAC`). |
 | `avrcp`  | Remote control: the speaker's buttons (play, pause, next, previous) and its own volume (absolute volume, with its knob followed); a sink hears when the player changes track (`Session.WatchTrack`). |
+| `aac`    | An AAC LC decoder (44.1 or 48 kHz, mono or stereo) in integers only, which allocates nothing per frame: real time on a Cortex-M0+ without an FPU (Pico W). It takes A2DP's LATM frames, or bare raw_data_blocks. |
 | `sbc`    | The SBC encoder every Bluetooth speaker takes, which allocates nothing per frame; `NewFixedEncoder` is the same in integers only, fast enough for real time on a Cortex-M0+ without an FPU (Pico W). And an integer decoder. |
 | `sim`    | Simulated controllers sharing a simulated air, at Bluetooth's data rate, which can be jammed. |
 | `sim/speaker` | A simulated speaker that plays in real time and counts its stutters (`NewAAC`: one that takes AAC too). |
@@ -107,6 +108,20 @@ h.Init()
 h.SetScan(true, true) // connectable, and discoverable while pairing
 ```
 
+With `sink.OfferAAC(true)`, phones that send AAC (an iPhone does) send
+it instead of SBC: `st.Codec == avdtp.CodecAAC`, `st.AAC` its settings,
+and each `Read` one frame, an LATM AudioMuxElement of 1024 samples:
+
+```go
+dec := aac.NewDecoder()
+pcm := make([]int16, 2*aac.FrameSamples)
+// for each m from st.Read:
+dec.DecodeLATM(m.Frames, pcm) // stereo, at dec.Config().SampleRate
+```
+
+A stream is either codec, and an AAC stream takes its SBC end point's
+place: `NewSinkFor`'s sources still play one stream each.
+
 ## Transports
 
 The transport is anything that carries HCI packets as H4
@@ -157,15 +172,16 @@ The test workflow builds them for the Pico W and the Pico 2 W.
 
 ```sh
 go test ./...
-tinygo test ./sbc/... ./avdtp/... ./l2cap/... ./sdp/... ./sim/... ./a2dp/...
+tinygo test ./sbc/... ./avdtp/... ./l2cap/... ./sdp/... ./sim/... ./a2dp/... ./aac/...
 ```
 
 The tests pair, reconnect with a saved key, meet a speaker that forgot
 us, play a tone, jam the air, talk to an older speaker's AVDTP, and use
-the remote control, all on the simulator. Some decode the SBC with
-ffmpeg: `ffmpeg` on the PATH, or the one `FFMPEG` names
-(`FFMPEG=/path/to/ffmpeg go test ./...`). Without ffmpeg (and under
-TinyGo) those are skipped.
+the remote control, and stream AAC to a sink, all on the simulator. Some
+decode the SBC with ffmpeg: `ffmpeg` on the PATH, or the one `FFMPEG`
+names (`FFMPEG=/path/to/ffmpeg go test ./...`). Without ffmpeg (and under
+TinyGo) those are skipped. The AAC decoder's tests need no ffmpeg: they
+compare it with ffmpeg's decoding of the frames in `aac/testdata`.
 
 ## Hardware notes
 
