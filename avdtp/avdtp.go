@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 // Package avdtp implements AVDTP, the transport under A2DP, in both roles.
-// Codecs: SBC, and AAC with frames made elsewhere. AVDTP is big-endian.
+// Codecs: SBC, and AAC with frames made or decoded elsewhere. AVDTP is
+// big-endian.
 package avdtp
 
 import (
@@ -417,9 +418,16 @@ type Endpoint struct {
 	OnStart func(*Stream)
 	OnStop  func(*Stream)
 
+	mu   sync.Mutex
+	off  bool // not offered (SetOffered)
+	own  use
+	uses *use // shared with other end points (Share), or nil
+}
+
+// use is whether an end point (or a set of them, Share) has a stream.
+type use struct {
 	mu    sync.Mutex
 	inUse bool
-	off   bool // not offered (SetOffered)
 }
 
 // SetOffered sets whether the endpoint is listed and configurable.
@@ -427,6 +435,43 @@ func (e *Endpoint) SetOffered(on bool) {
 	e.mu.Lock()
 	e.off = !on
 	e.mu.Unlock()
+}
+
+// Share makes eps one end point as far as streams go: while one of them
+// has a stream, all are listed as in use and refuse another, as when a
+// speaker plays one stream at a time and offers each codec on an end
+// point of its own. Call it before the agent runs.
+func Share(eps ...*Endpoint) {
+	u := &use{}
+	for _, e := range eps {
+		e.uses = u
+	}
+}
+
+func (e *Endpoint) use() *use {
+	if e.uses != nil {
+		return e.uses
+	}
+	return &e.own
+}
+
+// take marks e in use, unless it already is.
+func (e *Endpoint) take() bool {
+	u := e.use()
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.inUse {
+		return false
+	}
+	u.inUse = true
+	return true
+}
+
+func (e *Endpoint) busy() bool {
+	u := e.use()
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.inUse
 }
 
 // Remote is a stream end point of the other side.
@@ -692,13 +737,13 @@ func (s *Session) command(label, signal byte, p []byte) {
 		var r []byte
 		for _, e := range s.a.local {
 			e.mu.Lock()
-			inUse, off := e.inUse, e.off
+			off := e.off
 			e.mu.Unlock()
 			if off {
 				continue
 			}
 			b0 := e.SEID << 2
-			if inUse {
+			if e.busy() {
 				b0 |= 0x02
 			}
 			b1 := byte(0x00 << 4) // audio
@@ -736,22 +781,20 @@ func (s *Session) command(label, signal byte, p []byte) {
 			return
 		}
 		e.mu.Lock()
-		if e.off {
-			e.mu.Unlock()
+		off := e.off
+		e.mu.Unlock()
+		if off {
 			s.reply(label, msgReject, signal, []byte{catMediaCodec, errUnsupportedCfg})
 			return
 		}
-		busy := e.inUse
-		e.inUse = !busy
-		e.mu.Unlock()
+		if !e.take() {
+			s.reply(label, msgReject, signal, []byte{0, errSEPInUse})
+			return
+		}
 		s.mu.Lock()
-		if busy || s.stream != nil {
+		if s.stream != nil {
 			s.mu.Unlock()
-			if !busy {
-				e.mu.Lock()
-				e.inUse = false
-				e.mu.Unlock()
-			}
+			e.release()
 			s.reply(label, msgReject, signal, []byte{0, errSEPInUse})
 			return
 		}
@@ -876,13 +919,9 @@ func (s *Session) configure(local *Endpoint, seid byte, c Caps, remoteDelay bool
 	if local.Caps.Codec != c.Codec {
 		return nil, errWrongCodec
 	}
-	local.mu.Lock()
-	if local.inUse {
-		local.mu.Unlock()
+	if !local.take() {
 		return nil, Error(errSEPInUse)
 	}
-	local.inUse = true
-	local.mu.Unlock()
 	c.DelayReporting = remoteDelay && local.Caps.DelayReporting
 	st := newStream(s, local, seid, c, c.DelayReporting)
 	s.mu.Lock()
@@ -925,7 +964,8 @@ func (s *Session) mediaArrived(ch *l2cap.Channel) bool {
 }
 
 func (e *Endpoint) release() {
-	e.mu.Lock()
-	e.inUse = false
-	e.mu.Unlock()
+	u := e.use()
+	u.mu.Lock()
+	u.inUse = false
+	u.mu.Unlock()
 }
