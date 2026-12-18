@@ -461,7 +461,8 @@ type Channel struct {
 	err           error
 	onClose       []func()
 
-	in chan []byte
+	in      chan []byte
+	Dropped int // packets lost because nothing read them in time
 
 	txMu sync.Mutex
 	tx   []byte
@@ -537,10 +538,13 @@ func (ch *Channel) OnClose(f func()) {
 	}
 }
 
+// deliver hands a packet to the channel's reader. It must not block:
+// the link's signaling and close wait on it, so a full queue drops it.
 func (ch *Channel) deliver(p []byte) {
 	select {
 	case ch.in <- p:
-	case <-ch.closed:
+	default:
+		ch.Dropped++
 	}
 }
 
