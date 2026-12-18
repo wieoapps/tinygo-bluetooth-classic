@@ -57,6 +57,8 @@ jobs:
         run: |
           tinygo build -size short -o /tmp/test.uf2 -target=pico-w -scheduler=tasks ./picow-speaker
           tinygo build -size short -o /tmp/test.uf2 -target=pico2-w -scheduler=tasks ./picow-speaker
+          tinygo build -size short -o /tmp/test.uf2 -target=pico-w -scheduler=tasks -stack-size=32KB ./picow-sink
+          tinygo build -size short -o /tmp/test.uf2 -target=pico2-w -scheduler=tasks -stack-size=32KB ./picow-sink
       - name: Build the whole stack for boards without a radio driver here
         working-directory: examples
         run: |
