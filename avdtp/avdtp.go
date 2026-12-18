@@ -57,6 +57,13 @@ const (
 	errBadState       = 0x31
 )
 
+// mediaWait is how long a Start waits for a media channel that is
+// opened but not yet handed to its stream.
+const mediaWait = time.Second
+
+// testMediaDelay holds up the hand-over of a new media channel, for tests.
+var testMediaDelay time.Duration
+
 // Media codec types.
 const (
 	CodecSBC = 0x00
@@ -831,6 +838,10 @@ func (s *Session) command(label, signal byte, p []byte) {
 			from, to := stateOpen, stateStreaming
 			if signal == sigSuspend {
 				from, to = stateStreaming, stateOpen
+			} else if st != nil && st.isState(stateOpening) {
+				// The media channel may still be on its way to the
+				// stream (the acceptor hands it over in a goroutine).
+				st.WaitOpen(mediaWait)
 			}
 			if st == nil || !st.setState(from, to) {
 				s.reply(label, msgReject, signal, []byte{p[0], errBadState})
@@ -959,6 +970,9 @@ func (s *Session) configure(local *Endpoint, seid byte, c Caps, remoteDelay bool
 
 // mediaArrived takes the media channel of a stream the other side opened.
 func (s *Session) mediaArrived(ch *l2cap.Channel) bool {
+	if testMediaDelay > 0 {
+		time.Sleep(testMediaDelay)
+	}
 	s.mu.Lock()
 	st := s.stream
 	s.mu.Unlock()
