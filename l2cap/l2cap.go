@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
-// Package l2cap implements L2CAP basic mode over hci's ACL links.
+// Package l2cap is Bluetooth's L2CAP for classic links, basic mode
+// only: the channels SDP and AVDTP (A2DP) run on, over hci's ACL links.
 package l2cap
 
 import (
@@ -20,7 +21,8 @@ const (
 const (
 	cidSignal = 0x0001
 	cidFirst  = 0x0040
-	// defaultMTU applies when the other side gives none.
+	// defaultMTU is what a channel carries when the other side says
+	// nothing.
 	defaultMTU = 672
 	// minMTU is the smallest MTU BR/EDR allows; smaller ones are refused.
 	minMTU = 48
@@ -44,19 +46,32 @@ const (
 func le16(b []byte) uint16       { return uint16(b[0]) | uint16(b[1])<<8 }
 func putLE16(b []byte, v uint16) { b[0], b[1] = byte(v), byte(v>>8) }
 
-// Mux is a host's L2CAP: every link's channels.
+// Mux is the L2CAP side of a host: every link's channels.
 type Mux struct {
-	// MTU is the largest packet our channels take.
+	// MTU is the largest packet our channels take in.
 	MTU int
-	// Queue is how many unread packets a channel holds (default 32).
+	// Queue is how many packets a channel holds that haven't been read
+	// (default 32; each costs a slice header, so a microcontroller
+	// wants few).
 	Queue int
 
-	// OnLink, when set, is called with each new link; it must not block.
+	// OnLink, when set, is called with each new link (from the host's
+	// reader: it must not block).
 	OnLink func(*Link)
 
-	// RxSlots, when set before the first link, reuses that many receive buffers
-	// per link, sparing a microcontroller's GC. A queued packet is then valid only
-	// until RxSlots more arrive: keep Queue < RxSlots/2 and use each packet before the next Read.
+	// OnConnReq, when set, is told of each channel the other side asks
+	// for: its PSM, and whether something listens on it (from the host's
+	// reader: it must not block). What a phone opens after pairing (SDP,
+	// then AVDTP and AVCTP) shows how far it got.
+	OnConnReq func(l *Link, psm uint16, taken bool)
+
+	// RxSlots, when set (before the first link), keeps each link's
+	// incoming packets in that many buffers made once, used in turn,
+	// instead of a new one per packet: a device taking a stream in gets
+	// tens of packets a second, which on a microcontroller is garbage the
+	// collector can't keep up with. A packet a channel holds is then good
+	// only until RxSlots more have come, so Queue must stay below
+	// RxSlots/2 and readers must use each packet before the next Read.
 	RxSlots int
 
 	h      *hci.Host
@@ -65,21 +80,22 @@ type Mux struct {
 	listen map[uint16]func(*Channel)
 }
 
-// New puts L2CAP on the host; call it before the host's Init.
+// New puts L2CAP on the host. Call it before the host's Init.
 func New(h *hci.Host) *Mux {
 	m := &Mux{MTU: defaultMTU, Queue: 32, h: h, links: map[*hci.Conn]*Link{}, listen: map[uint16]func(*Channel){}}
 	h.OnConnect = m.connected
 	return m
 }
 
-// Listen calls accept, in its own goroutine, with each channel opened to psm.
+// Listen takes channels others open to psm, calling accept with each
+// once it is set up (in a goroutine of its own).
 func (m *Mux) Listen(psm uint16, accept func(*Channel)) {
 	m.mu.Lock()
 	m.listen[psm] = accept
 	m.mu.Unlock()
 }
 
-// Link is the L2CAP side of ACL link c.
+// Link is the L2CAP side of the ACL link c.
 func (m *Mux) Link(c *hci.Conn) *Link {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -126,7 +142,8 @@ type Link struct {
 	rx      chan []byte
 	Dropped int // packets lost because the link's queue was full
 
-	// slots are the receive buffers used in turn (Mux.RxSlots; nil: allocate).
+	// slots are the buffers incoming packets are copied into, in turn
+	// (Mux.RxSlots; nil: a new one each).
 	slots [][]byte
 	slot  int
 
@@ -134,14 +151,16 @@ type Link struct {
 	sigBuf [64]byte
 }
 
-// Conn is the ACL link.
+// Conn is the ACL link underneath.
 func (l *Link) Conn() *hci.Conn { return l.c }
 
 // data takes a packet from the host's reader. It must not block: the
-// reader also delivers the flow control senders wait for.
+// reader also brings the flow control that sending waits for.
 func (l *Link) data(pdu []byte) {
 	if l.slots != nil && len(l.rx) == cap(l.rx) {
-		// Full: drop before taking a slot, which may still hold a queued packet.
+		// Full: drop it before taking a slot. The slot next in turn may
+		// still be in use (the queue's, or the reader's packet), and
+		// copying into it first garbled that packet.
 		l.Dropped++
 		return
 	}
@@ -208,6 +227,7 @@ func (l *Link) packet(p []byte) {
 	}
 }
 
+// send sends a signaling command or response.
 func (l *Link) send(code, ident byte, parts ...[]byte) error {
 	l.sigMu.Lock()
 	defer l.sigMu.Unlock()
@@ -299,7 +319,11 @@ func (l *Link) signal(code, ident byte, p []byte) {
 		psm, scid := le16(p), le16(p[2:])
 		l.m.mu.Lock()
 		accept := l.m.listen[psm]
+		onReq := l.m.OnConnReq
 		l.m.mu.Unlock()
+		if onReq != nil {
+			onReq(l, psm, accept != nil)
+		}
 		if accept == nil {
 			_ = l.send(sigConnRsp, ident, u16(0), u16(scid), u16(0x0002), u16(0)) // PSM not supported
 			return
@@ -428,12 +452,12 @@ func (e ConnError) Error() string {
 	return "l2cap: the device refused the channel"
 }
 
-// ErrClosed is returned on a closed channel.
+// ErrClosed is returned on a channel that has closed.
 var ErrClosed = errors.New("l2cap: channel closed")
 
 var errTimeout = errors.New("l2cap: no answer from the device")
 
-// Open opens a channel to psm.
+// Open opens a channel to psm on the device.
 func (l *Link) Open(psm uint16) (*Channel, error) {
 	ch := l.newChannel(psm)
 	if err := l.send(sigConnReq, l.newIdent(), u16(psm), u16(ch.local)); err != nil {
@@ -459,9 +483,8 @@ type Channel struct {
 	PSM uint16
 	// RemoteMTU is the largest packet the other side takes.
 	RemoteMTU int
-
-	l      *Link
-	accept func(*Channel)
+	l         *Link
+	accept    func(*Channel)
 
 	mu            sync.Mutex
 	local, remote uint16
@@ -479,10 +502,10 @@ type Channel struct {
 	tx   []byte
 }
 
-// Link is the channel's link.
+// Link is the link the channel runs on.
 func (ch *Channel) Link() *Link { return ch.l }
 
-// configure sends our settings (just the MTU).
+// configure sends our settings: just the MTU.
 func (ch *Channel) configure() {
 	ch.mu.Lock()
 	if ch.sentConfig {
@@ -495,7 +518,8 @@ func (ch *Channel) configure() {
 	_ = ch.l.send(sigConfigReq, ch.l.newIdent(), u16(remote), u16(0), []byte{0x01, 2}, u16(uint16(ch.l.m.MTU)))
 }
 
-// configured marks one side's settings accepted; both open the channel.
+// configured notes one side's settings accepted; with both, the channel
+// is open.
 func (ch *Channel) configured(ours bool) {
 	ch.mu.Lock()
 	if ours {
@@ -533,11 +557,12 @@ func (ch *Channel) shut(err error) {
 	}
 }
 
-// Closed is closed once the channel closes.
+// Closed is closed once the channel is.
 func (ch *Channel) Closed() <-chan struct{} { return ch.closed }
 
-// OnClose calls f in a goroutine once the channel closes (or now).
-// Saves a waiting goroutine's stack, kilobytes on a microcontroller.
+// OnClose calls f (in a goroutine of its own) once the channel closes,
+// or now if it has. Unlike a goroutine waiting on Closed, it takes no
+// stack meanwhile: on a microcontroller each one is kilobytes.
 func (ch *Channel) OnClose(f func()) {
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
@@ -559,7 +584,7 @@ func (ch *Channel) deliver(p []byte) {
 	}
 }
 
-// Read waits up to d (0: forever) for the next packet.
+// Read waits up to d for the next packet (d 0: for ever).
 func (ch *Channel) Read(d time.Duration) ([]byte, error) {
 	var tc <-chan time.Time
 	if d > 0 {
@@ -571,7 +596,7 @@ func (ch *Channel) Read(d time.Duration) ([]byte, error) {
 	case p := <-ch.in:
 		return p, nil
 	case <-ch.closed:
-		// Packets from before the close are still read.
+		// What came before the close is still read.
 		select {
 		case p := <-ch.in:
 			return p, nil
@@ -586,10 +611,11 @@ func (ch *Channel) Read(d time.Duration) ([]byte, error) {
 // ErrTooBig is returned for a packet over the other side's MTU.
 var ErrTooBig = errors.New("l2cap: packet bigger than the channel takes")
 
-// smallTx is the initial send buffer; it grows to the MTU when needed.
+// smallTx is the send buffer of a channel whose packets are all small
+// (signalling): it grows to the MTU at the first bigger one.
 const smallTx = 64
 
-// Send sends one packet.
+// Send sends one packet on the channel.
 func (ch *Channel) Send(p []byte) error {
 	if len(p) > ch.RemoteMTU {
 		return ErrTooBig
@@ -602,7 +628,9 @@ func (ch *Channel) Send(p []byte) error {
 	ch.txMu.Lock()
 	defer ch.txMu.Unlock()
 	if cap(ch.tx) < 4+len(p) {
-		// Sized on first send, so signaling channels don't hold an MTU buffer each.
+		// Made on the first send, as big as that needs: signalling
+		// channels only ever send a few bytes, so a link's channels
+		// don't each hold an MTU-sized buffer.
 		n := smallTx
 		if len(p) > smallTx {
 			n = max(ch.l.m.MTU, len(p))
