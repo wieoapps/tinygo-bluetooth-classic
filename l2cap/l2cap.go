@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/wieoapps/tinygo-bluetooth-classic/hci"
+	"github.com/wieoapps/tinygo-bluetooth-classic/internal/later"
 )
 
 // Well-known PSMs.
@@ -594,7 +595,7 @@ func (ch *Channel) shut(err error) {
 		ch.err = err
 		close(ch.closed)
 		for _, f := range ch.onClose {
-			go f()
+			later.Run(f)
 		}
 		ch.onClose = nil
 	}
@@ -603,15 +604,16 @@ func (ch *Channel) shut(err error) {
 // Closed is closed once the channel is.
 func (ch *Channel) Closed() <-chan struct{} { return ch.closed }
 
-// OnClose calls f (in a goroutine of its own) once the channel closes,
-// or now if it has. Unlike a goroutine waiting on Closed, it takes no
-// stack meanwhile: on a microcontroller each one is kilobytes.
+// OnClose calls f on a shared goroutine once the channel closes, or now
+// if it has. Unlike a goroutine waiting on Closed, it takes no stack
+// meanwhile: on a microcontroller each one is kilobytes. f must return
+// soon.
 func (ch *Channel) OnClose(f func()) {
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
 	select {
 	case <-ch.closed:
-		go f()
+		later.Run(f)
 	default:
 		ch.onClose = append(ch.onClose, f)
 	}

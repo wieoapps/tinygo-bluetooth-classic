@@ -374,3 +374,54 @@ func TestBothStartAtOnce(t *testing.T) {
 		t.Fatalf("OnStream told %d times for 11 starts", streams)
 	}
 }
+
+// Close and stop callbacks share one goroutine. A sink's OnStop that
+// calls back into the stack, closing the stream and waiting for it to
+// end, holds none of them up: the phone's stream ends, and the phone
+// plays again.
+func TestSinkClosesFromOnStop(t *testing.T) {
+	sink, phone, _ := sinkSetup(t, func() bool { return true })
+	started := make(chan *avdtp.Stream, 4)
+	stopped := make(chan error, 4)
+	sink.OnStream = func(st *avdtp.Stream) { started <- st }
+	sink.OnStop = func(st *avdtp.Stream) {
+		err := st.Close()
+		select {
+		case <-st.Done():
+		case <-time.After(2 * time.Second):
+			err = errors.New("the stream closed in OnStop never ended")
+		}
+		stopped <- err
+	}
+	ds, err := phone.Speakers(2 * time.Second)
+	if err != nil || len(ds) != 1 {
+		t.Fatalf("found %+v %v", ds, err)
+	}
+	for i := 0; i < 3; i++ {
+		st, err := phone.Connect(ds[0].Addr)
+		if err != nil {
+			t.Fatalf("connect %d: %v", i, err)
+		}
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("play %d: OnStream not told", i)
+		}
+		if err := st.Suspend(); err != nil {
+			t.Fatalf("suspend %d: %v", i, err)
+		}
+		select {
+		case err := <-stopped:
+			if err != nil {
+				t.Fatalf("play %d: %v", i, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("play %d: OnStop not told", i)
+		}
+		select {
+		case <-st.Done():
+		case <-time.After(3 * time.Second):
+			t.Fatalf("play %d: the phone's stream never ended", i)
+		}
+	}
+}
