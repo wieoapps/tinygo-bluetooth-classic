@@ -84,3 +84,35 @@ func TestChannel(t *testing.T) {
 		t.Fatal("channel stayed open without its link")
 	}
 }
+
+// An MTU under BR/EDR's least (48) is refused, not taken.
+func TestTinyMTU(t *testing.T) {
+	air := sim.NewAir()
+	pc := air.Controller(hci.Addr{1, 2, 3, 4, 5, 6})
+	sc := air.Controller(hci.Addr{6, 5, 4, 3, 2, 1})
+	defer pc.Close()
+	defer sc.Close()
+	pico, spk := hci.New(pc, hci.MemKeys{}), hci.New(sc, hci.MemKeys{})
+	pm, sm := New(pico), New(spk)
+	pm.MTU = 8
+	spk.Discoverable = true
+	for _, h := range []*hci.Host{pico, spk} {
+		if err := h.Init(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := make(chan *Channel, 1)
+	sm.Listen(PSMAVDTP, func(ch *Channel) { got <- ch })
+	c, err := pico.Connect(spk.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ch, err := pm.Link(c).Open(PSMAVDTP); err == nil {
+		t.Fatalf("a channel with MTU 8 opened (remote MTU %d)", ch.RemoteMTU)
+	}
+	select {
+	case ch := <-got:
+		t.Fatalf("the speaker took MTU %d", ch.RemoteMTU)
+	case <-time.After(200 * time.Millisecond):
+	}
+}

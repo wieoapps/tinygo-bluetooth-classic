@@ -129,6 +129,10 @@ func Parse(b []byte) (Elem, []byte, error) {
 	case sz == 6 && len(b) >= 2:
 		n, b = int(be16(b)), b[2:]
 	case sz == 7 && len(b) >= 4:
+		// Checked as uint32: on 32-bit boards int(…) of 2 GB and up is negative.
+		if be32(b) > uint32(len(b)-4) {
+			return Elem{}, nil, errBad
+		}
 		n, b = int(be32(b)), b[4:]
 	default:
 		return Elem{}, nil, errBad
@@ -505,8 +509,12 @@ func answer(recs []Record, req []byte, mtu int) []byte {
 			return errorRsp(0x0005) // invalid continuation state
 		}
 	}
+	// A tiny MTU still gets a byte per answer, not a negative cut.
 	if room := mtu - 5 - 2 - 3; max > room {
 		max = room
+	}
+	if max < 1 {
+		max = 1
 	}
 	part := full[off:]
 	next := []byte{0}

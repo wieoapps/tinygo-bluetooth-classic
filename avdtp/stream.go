@@ -307,6 +307,9 @@ func (st *Stream) Send(frames []byte, n int, ts uint32) error {
 	if !streaming || media == nil {
 		return errNotStreaming
 	}
+	if mediaHeader+len(frames) > media.RemoteMTU {
+		return l2cap.ErrTooBig
+	}
 	st.txMu.Lock()
 	defer st.txMu.Unlock()
 	if cap(st.tx) < mediaHeader+len(frames) {

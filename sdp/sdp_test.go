@@ -91,3 +91,22 @@ func TestEncoding(t *testing.T) {
 		t.Fatalf("%x", got)
 	}
 }
+
+// Malformed or hostile requests get an error, never a crash: a 4 GB
+// length (negative as an int on 32-bit boards), and a client MTU too
+// small for any answer.
+func TestHostileRequests(t *testing.T) {
+	if _, _, err := Parse([]byte{0x37, 0xFF, 0xFF, 0xFF, 0xFF, 1, 2}); err == nil {
+		t.Fatal("a 4 GB element parsed")
+	}
+	req := []byte{pduSearchAttrReq, 0, 1, 0, 9, 0x37, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0x10, 0, 0}
+	_ = answer(nil, req, 672)
+	recs := []Record{A2DP(0x10001, true, "A speaker")}
+	params := append(Seq(UUID16(UUIDAudioSink)), 0x00, 0x10)
+	params = append(params, Seq(Uint32(0x0000FFFF))...)
+	params = append(params, 0)
+	req = append([]byte{pduSearchAttrReq, 0, 1, byte(len(params) >> 8), byte(len(params))}, params...)
+	for mtu := 0; mtu < 12; mtu++ {
+		_ = answer(recs, req, mtu)
+	}
+}

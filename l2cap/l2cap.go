@@ -22,6 +22,8 @@ const (
 	cidFirst  = 0x0040
 	// defaultMTU applies when the other side gives none.
 	defaultMTU = 672
+	// minMTU is the smallest MTU BR/EDR allows; smaller ones are refused.
+	minMTU = 48
 )
 
 // Signaling codes.
@@ -337,6 +339,11 @@ func (l *Link) signal(code, ident byte, p []byte) {
 		}
 		if unknown != nil {
 			_ = l.send(sigConfigRsp, ident, u16(ch.remote), u16(0), u16(0x0003), unknown)
+			return
+		}
+		if mtu < minMTU {
+			// Unacceptable parameters: BR/EDR's least MTU is 48.
+			_ = l.send(sigConfigRsp, ident, u16(ch.remote), u16(0), u16(0x0001), []byte{0x01, 2}, u16(minMTU))
 			return
 		}
 		ch.mu.Lock()
