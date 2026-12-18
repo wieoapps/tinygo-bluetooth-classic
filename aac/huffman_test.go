@@ -278,6 +278,8 @@ func TestGenerateTables(t *testing.T) {
 		if err != nil {
 			t.Skip(err) // no files (TinyGo on some hosts)
 		}
+		// Git on Windows may check the files out with CRLF line ends.
+		got = bytes.ReplaceAll(got, []byte("\r\n"), []byte("\n"))
 		if !bytes.Equal(got, want) {
 			t.Errorf("%s is stale: AAC_GEN_TABLES=1 go test -run GenerateTables", f.name)
 		}
