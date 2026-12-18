@@ -250,10 +250,16 @@ func (st *Stream) Start() error {
 		return ErrClosed
 	}
 	if _, err := st.s.request(sigStart, st.remote<<2); err != nil {
+		if st.isState(stateStreaming) {
+			return nil // the other side started it meanwhile
+		}
 		return err
 	}
-	st.setState(stateOpen, stateStreaming)
-	st.started()
+	// Told only if this changed the state: the other side's start may
+	// have come first, and told already.
+	if st.setState(stateOpen, stateStreaming) {
+		st.started()
+	}
 	return nil
 }
 
@@ -263,10 +269,14 @@ func (st *Stream) Suspend() error {
 		return nil
 	}
 	if _, err := st.s.request(sigSuspend, st.remote<<2); err != nil {
+		if st.isState(stateOpen) {
+			return nil // the other side suspended it meanwhile
+		}
 		return err
 	}
-	st.setState(stateStreaming, stateOpen)
-	st.stopped()
+	if st.setState(stateStreaming, stateOpen) {
+		st.stopped()
+	}
 	return nil
 }
 
