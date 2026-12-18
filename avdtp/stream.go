@@ -48,13 +48,21 @@ type Stream struct {
 	seq  uint16
 
 	// AAC frame being reassembled (sink only).
-	rx     []byte
-	rxN    int
-	rxSeq  uint16
-	rxTS   uint32
-	rxLast uint16 // the last packet's sequence number
-	rxAny  bool   // a packet came
-	rxSkip bool   // one went missing: wait for the end of a frame
+	rx       []byte
+	rxN      int
+	rxSeq    uint16
+	rxTS     uint32
+	rxLast   uint16 // the last packet's sequence number
+	rxAny    bool   // a packet came
+	rxSkip   bool   // one went missing: wait for the end of a frame
+	rxSkipTS uint32 // the timestamp of the frame being dropped
+	rxOut    []byte // the frame handed out last
+	rxHeld   bool   // rx is a whole frame, for the next Read
+
+	// NoMarker makes SendAAC leave the RTP marker bit clear, as iPhones
+	// do: a sink must find a frame's end by the next one's timestamp.
+	// For tests.
+	NoMarker bool
 
 	// SinkDelay is the delay our sink reports.
 	SinkDelay time.Duration
@@ -365,7 +373,7 @@ func (st *Stream) SendAAC(element []byte, ts uint32) error {
 	}
 	for len(element) > 0 {
 		n := min(len(element), room)
-		b := st.rtp(ts, n == len(element))
+		b := st.rtp(ts, n == len(element) && !st.NoMarker)
 		b = append(b, element[:n]...)
 		if err := media.Send(b); err != nil {
 			return err
@@ -398,8 +406,17 @@ func (st *Stream) Read(d time.Duration) (Media, error) {
 	if media == nil {
 		return Media{}, ErrClosed
 	}
+	deadline := time.Now().Add(d)
 	for {
-		p, err := media.Read(d)
+		if st.rxHeld {
+			st.rxHeld = false
+			return st.rxFinish(), nil
+		}
+		if st.Codec == CodecAAC && !time.Now().Before(deadline) {
+			// Packets came, but no whole frame.
+			return Media{}, ErrNoFrame
+		}
+		p, err := media.Read(max(time.Until(deadline), time.Millisecond))
 		if err != nil {
 			select {
 			case <-media.Closed():
@@ -423,28 +440,65 @@ func (st *Stream) Read(d time.Duration) (Media, error) {
 		if st.Codec != CodecAAC {
 			return Media{Seq: seq, TS: ts, N: int(p[hl] & 0x0F), Frames: p[hl+1:], Packets: 1}, nil
 		}
+		marker := p[1]&0x80 != 0
 		if st.rxAny && seq != st.rxLast+1 {
-			// Lost packet: drop up to the end of a frame.
-			st.rxN, st.rxSkip = 0, true
+			// Lost packet: drop the frame it was in, which goes on while
+			// the timestamp stays.
+			st.rxN, st.rxSkip, st.rxSkipTS = 0, true, ts
 		}
 		st.rxLast, st.rxAny = seq, true
 		if st.rxSkip {
-			st.rxSkip = p[1]&0x80 == 0
-			continue
+			if ts == st.rxSkipTS {
+				st.rxSkip = !marker
+				continue
+			}
+			st.rxSkip = false // a new frame
 		}
-		if st.rxN > 0 && ts != st.rxTS {
-			st.rxN = 0 // a new frame, though the last never ended
+		// A frame ends at a packet with the marker bit, or where the next
+		// begins (a new timestamp): iPhones set no marker.
+		var done Media
+		ended := st.rxN > 0 && ts != st.rxTS
+		if ended {
+			done = st.rxFinish()
 		}
 		if st.rxN == 0 {
 			st.rx, st.rxSeq, st.rxTS = st.rx[:0], seq, ts
 		}
+		if len(st.rx)+len(p)-hl > maxAACFrame {
+			st.rxN, st.rxSkip, st.rxSkipTS = 0, true, ts
+			if ended {
+				return done, nil
+			}
+			continue
+		}
 		st.rx = append(st.rx, p[hl:]...)
 		st.rxN++
-		if p[1]&0x80 == 0 {
-			continue // more to come
+		switch {
+		case ended && marker:
+			st.rxHeld = true // this one too, at the next Read
+			return done, nil
+		case ended:
+			return done, nil
+		case marker:
+			return st.rxFinish(), nil
 		}
-		m := Media{Seq: st.rxSeq, TS: st.rxTS, N: 1, Frames: st.rx, Packets: st.rxN}
-		st.rxN = 0
-		return m, nil
 	}
+}
+
+// maxAACFrame is the most an AAC frame may grow to while it comes in
+// (an AAC frame is at most 768 bytes a channel); a sender that never
+// ends one has it dropped instead of growing without limit.
+const maxAACFrame = 4096
+
+// ErrNoFrame is Read's error when packets came within its time but no
+// whole AAC frame.
+var ErrNoFrame = errors.New("avdtp: no whole frame yet")
+
+// rxFinish hands out the frame put together, keeping the buffer the last
+// one was in to put the next together.
+func (st *Stream) rxFinish() Media {
+	m := Media{Seq: st.rxSeq, TS: st.rxTS, N: 1, Frames: st.rx, Packets: st.rxN}
+	st.rx, st.rxOut = st.rxOut[:0], st.rx
+	st.rxN = 0
+	return m
 }
