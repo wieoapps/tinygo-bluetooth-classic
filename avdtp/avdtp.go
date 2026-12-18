@@ -617,7 +617,9 @@ func (s *Session) run() {
 		delete(s.pending, label)
 		s.mu.Unlock()
 		if ch != nil {
-			ch <- p
+			// A copy: p is good only until the next Read (l2cap's
+			// receive slots), and the requester reads it later.
+			ch <- append([]byte(nil), p...)
 		}
 	}
 }

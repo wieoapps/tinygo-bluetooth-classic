@@ -66,12 +66,13 @@ type Mux struct {
 	OnConnReq func(l *Link, psm uint16, taken bool)
 
 	// RxSlots, when set (before the first link), keeps each link's
-	// incoming packets in that many buffers made once, used in turn,
-	// instead of a new one per packet: a device taking a stream in gets
-	// tens of packets a second, which on a microcontroller is garbage the
-	// collector can't keep up with. A packet a channel holds is then good
-	// only until RxSlots more have come, so Queue must stay below
-	// RxSlots/2 and readers must use each packet before the next Read.
+	// incoming packets in that many buffers made once, reused, instead
+	// of a new one per packet: a device taking a stream in gets tens of
+	// packets a second, which on a microcontroller is garbage the
+	// collector can't keep up with. A packet read is then good only
+	// until the channel's next Read. A slot is free again once its
+	// packet was dropped or its reader read again; while none is free
+	// (readers behind) packets get new buffers instead.
 	RxSlots int
 
 	h      *hci.Host
@@ -108,15 +109,14 @@ func (m *Mux) connected(c *hci.Conn) {
 		c:     c,
 		chans: map[uint16]*Channel{},
 		next:  cidFirst,
-		rx:    make(chan []byte, 64),
+		rx:    make(chan rxPacket, 64),
 	}
 	if m.RxSlots > 0 {
-		l.rx = make(chan []byte, m.RxSlots/2)
-		if reuseSlots {
-			l.slots = make([][]byte, m.RxSlots)
-			for i := range l.slots {
-				l.slots[i] = make([]byte, 0, 4+m.MTU)
-			}
+		l.rx = make(chan rxPacket, m.RxSlots/2)
+		l.slots = make([][]byte, m.RxSlots)
+		l.busy = make([]bool, m.RxSlots)
+		for i := range l.slots {
+			l.slots[i] = make([]byte, 0, 4+m.MTU)
 		}
 	}
 	m.mu.Lock()
@@ -139,16 +139,51 @@ type Link struct {
 	next  uint16
 	ident byte
 
-	rx      chan []byte
+	rx      chan rxPacket
 	Dropped int // packets lost because the link's queue was full
 
-	// slots are the buffers incoming packets are copied into, in turn
-	// (Mux.RxSlots; nil: a new one each).
-	slots [][]byte
-	slot  int
+	// slots are the buffers incoming packets are copied into (Mux.RxSlots;
+	// nil: a new one each). busy marks those whose packet is queued or
+	// still read.
+	slots  [][]byte
+	slotMu sync.Mutex
+	busy   []bool
+	slot   int // where the search for a free one starts
 
 	sigMu  sync.Mutex
 	sigBuf [64]byte
+}
+
+// rxPacket is an incoming packet and the slot it is in (-1: none, a
+// buffer of its own).
+type rxPacket struct {
+	b    []byte
+	slot int
+}
+
+// take marks a free slot busy and gives it, or -1 if all are busy.
+func (l *Link) take() int {
+	l.slotMu.Lock()
+	defer l.slotMu.Unlock()
+	for i := range l.busy {
+		k := (l.slot + i) % len(l.busy)
+		if !l.busy[k] {
+			l.busy[k] = true
+			l.slot = (k + 1) % len(l.busy)
+			return k
+		}
+	}
+	return -1
+}
+
+// release frees slot k once nothing uses its packet any more.
+func (l *Link) release(k int) {
+	if k < 0 {
+		return
+	}
+	l.slotMu.Lock()
+	l.busy[k] = false
+	l.slotMu.Unlock()
 }
 
 // Conn is the ACL link underneath.
@@ -157,32 +192,37 @@ func (l *Link) Conn() *hci.Conn { return l.c }
 // data takes a packet from the host's reader. It must not block: the
 // reader also brings the flow control that sending waits for.
 func (l *Link) data(pdu []byte) {
-	if l.slots != nil && len(l.rx) == cap(l.rx) {
-		// Full: drop it before taking a slot. The slot next in turn may
-		// still be in use (the queue's, or the reader's packet), and
-		// copying into it first garbled that packet.
+	if len(l.rx) == cap(l.rx) {
+		// Full: drop it before taking a slot or a buffer (only this
+		// goroutine adds to the queue).
 		l.Dropped++
 		return
 	}
-	var p []byte
-	if l.slots == nil || len(pdu) > cap(l.slots[l.slot]) {
-		p = append([]byte(nil), pdu...) // bigger than our MTU: rare
+	pk := rxPacket{slot: -1}
+	if l.slots != nil && len(pdu) <= cap(l.slots[0]) {
+		pk.slot = l.take()
+	}
+	if pk.slot >= 0 {
+		pk.b = append(l.slots[pk.slot][:0], pdu...)
 	} else {
-		p = append(l.slots[l.slot][:0], pdu...)
-		l.slot = (l.slot + 1) % len(l.slots)
+		// No slots, none free, or bigger than our MTU.
+		pk.b = append([]byte(nil), pdu...)
 	}
 	select {
-	case l.rx <- p:
+	case l.rx <- pk:
 	default:
 		l.Dropped++
+		l.release(pk.slot)
 	}
 }
 
 func (l *Link) run() {
 	for {
 		select {
-		case p := <-l.rx:
-			l.packet(p)
+		case pk := <-l.rx:
+			if !l.packet(pk) {
+				l.release(pk.slot)
+			}
 		case <-l.c.Closed():
 			l.m.mu.Lock()
 			delete(l.m.links, l.c)
@@ -199,32 +239,33 @@ func (l *Link) run() {
 	}
 }
 
-func (l *Link) packet(p []byte) {
+// packet handles one incoming packet, reporting whether a channel took
+// it (and frees its slot later).
+func (l *Link) packet(pk rxPacket) bool {
+	p := pk.b
 	if len(p) < 4 {
-		return
+		return false
 	}
 	n, cid := int(le16(p)), le16(p[2:])
 	if n > len(p)-4 {
-		return
+		return false
 	}
 	p = p[4 : 4+n]
 	if cid == cidSignal {
 		for len(p) >= 4 {
 			k := int(le16(p[2:]))
 			if k > len(p)-4 {
-				return
+				return false
 			}
 			l.signal(p[0], p[1], p[4:4+k])
 			p = p[4+k:]
 		}
-		return
+		return false
 	}
 	l.mu.Lock()
 	ch := l.chans[cid]
 	l.mu.Unlock()
-	if ch != nil {
-		ch.deliver(p)
-	}
+	return ch != nil && ch.deliver(rxPacket{p, pk.slot})
 }
 
 // send sends a signaling command or response.
@@ -262,7 +303,8 @@ func (l *Link) newChannel(psm uint16) *Channel {
 		RemoteMTU: defaultMTU,
 		opened:    make(chan struct{}),
 		closed:    make(chan struct{}),
-		in:        make(chan []byte, l.m.Queue),
+		in:        make(chan rxPacket, l.m.Queue),
+		held:      -1,
 	}
 	l.chans[ch.local] = ch
 	return ch
@@ -495,7 +537,8 @@ type Channel struct {
 	err           error
 	onClose       []func()
 
-	in      chan []byte
+	in      chan rxPacket
+	held    int // the slot of the packet last read (-1: none)
 	Dropped int // packets lost because nothing read them in time
 
 	txMu sync.Mutex
@@ -574,18 +617,36 @@ func (ch *Channel) OnClose(f func()) {
 	}
 }
 
-// deliver hands a packet to the channel's reader. It must not block:
-// the link's signaling and close wait on it, so a full queue drops it.
-func (ch *Channel) deliver(p []byte) {
+// deliver hands a packet to the channel's reader, reporting whether it
+// took it. It must not block: the link's signaling and close wait on
+// it, so a full queue drops it.
+func (ch *Channel) deliver(pk rxPacket) bool {
 	select {
-	case ch.in <- p:
+	case ch.in <- pk:
+		return true
 	default:
 		ch.Dropped++
+		return false
 	}
 }
 
-// Read waits up to d for the next packet (d 0: for ever).
+// got notes the packet now read, whose slot the next Read frees.
+func (ch *Channel) got(pk rxPacket) []byte {
+	ch.mu.Lock()
+	ch.held = pk.slot
+	ch.mu.Unlock()
+	return pk.b
+}
+
+// Read waits up to d for the next packet (d 0: for ever). With receive
+// slots (Mux.RxSlots) the packet is good until the next Read.
 func (ch *Channel) Read(d time.Duration) ([]byte, error) {
+	// The packet read before is done with: its slot is free again.
+	ch.mu.Lock()
+	k := ch.held
+	ch.held = -1
+	ch.mu.Unlock()
+	ch.l.release(k)
 	var tc <-chan time.Time
 	if d > 0 {
 		t := time.NewTimer(d)
@@ -593,13 +654,13 @@ func (ch *Channel) Read(d time.Duration) ([]byte, error) {
 		tc = t.C
 	}
 	select {
-	case p := <-ch.in:
-		return p, nil
+	case pk := <-ch.in:
+		return ch.got(pk), nil
 	case <-ch.closed:
 		// What came before the close is still read.
 		select {
-		case p := <-ch.in:
-			return p, nil
+		case pk := <-ch.in:
+			return ch.got(pk), nil
 		default:
 		}
 		return nil, ch.err
