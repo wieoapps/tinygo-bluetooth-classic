@@ -235,21 +235,32 @@ func (l *Link) newIdent() byte {
 func (l *Link) newChannel(psm uint16) *Channel {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	for l.chans[l.next] != nil {
-		l.next++
-	}
 	ch := &Channel{
 		l:         l,
 		PSM:       psm,
-		local:     l.next,
+		local:     l.newCID(),
 		RemoteMTU: defaultMTU,
 		opened:    make(chan struct{}),
 		closed:    make(chan struct{}),
 		in:        make(chan []byte, l.m.Queue),
 	}
-	l.next++
 	l.chans[ch.local] = ch
 	return ch
+}
+
+// newCID is a local CID not in use. Past 0xFFFF it starts again at
+// cidFirst: those below are signaling's and reserved. Call with l.mu.
+func (l *Link) newCID() uint16 {
+	for {
+		cid := l.next
+		l.next++
+		if l.next < cidFirst {
+			l.next = cidFirst
+		}
+		if cid >= cidFirst && l.chans[cid] == nil {
+			return cid
+		}
+	}
 }
 
 func (l *Link) byLocal(cid uint16) *Channel {
